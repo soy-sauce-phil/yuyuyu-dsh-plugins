@@ -354,9 +354,10 @@ window.__ModuleLoader__.load({
           const f = useFeed()
           const a = useAuth()
           const ref = useRef(null)
+          const restoring = useRef(false)
           useEffect(() => {
             if (!feed.threads.length && !feed.loading) loadFeed(true)
-            if (ref.current) ref.current.scrollTop = feed.scroll
+            if (feed.scroll) { restoring.current = true; restoreScroll(ref.current, feed.scroll, () => { restoring.current = false }) }
           }, [])
           useEffect(() => { if (ref.current && f.resets) ref.current.scrollTop = 0 }, [f.resets])
           const { refreshTick } = useStore()
@@ -364,7 +365,7 @@ window.__ModuleLoader__.load({
           useEffect(() => { if (refreshTick !== seenTick.current) { seenTick.current = refreshTick; loadFeed(true) } }, [refreshTick])
           const onScroll = (e) => {
             const el = e.currentTarget
-            feed.scroll = el.scrollTop
+            if (!restoring.current) feed.scroll = el.scrollTop
             if (el.scrollHeight - el.scrollTop - el.clientHeight < 120 && !feed.loading && !feed.error && feed.threads.length) loadFeed(false)
           }
           return h('div', { className: 'tb-scroll', ref, onScroll },
@@ -421,6 +422,26 @@ window.__ModuleLoader__.load({
               ' 粘贴 BDUSS。'))
         }
 
+        /**
+         * Put a scroll container back where it was. Setting scrollTop in one go can be clamped to
+         * whatever height the list has at that moment (the card may still be sizing, images may not
+         * be laid out yet), so keep trying for a few frames and stop once it sticks.
+         */
+        function restoreScroll(el, top, done) {
+          const finish = () => { done && done() }
+          if (!el || top == null) return finish()
+          const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (f) => setTimeout(f, 16)
+          let n = 0
+          const step = () => {
+            if (!el.isConnected || n > 60) return finish()
+            try { el.scrollTop = top } catch { return finish() }
+            if (Math.abs(el.scrollTop - top) < 2 || n >= 60) return finish()
+            n += 1
+            raf(step)
+          }
+          step()
+        }
+
         const forumCache = new Map()
         const forumScroll = new Map()
         function Forum({ entry }) {
@@ -431,13 +452,16 @@ window.__ModuleLoader__.load({
           const scrollRef = useRef(null)
           // remember where the list was scrolled, so coming back from a thread lands on the same spot
           const restored = useRef(null)
+          const restoring = useRef(false)
           React.useLayoutEffect(() => {
             const el = scrollRef.current
             if (!el || !st.data || restored.current === key) return
             restored.current = key
-            el.scrollTop = forumScroll.get(key) || 0
+            // a saved position means we came back from a thread; a new sort / page starts at the top
+            restoring.current = true
+            restoreScroll(el, forumScroll.get(key) || 0, () => { restoring.current = false })
           }, [key, st.data])
-          const onScroll = (e) => { if (restored.current === key) forumScroll.set(key, e.currentTarget.scrollTop) }
+          const onScroll = (e) => { if (restored.current === key && !restoring.current) forumScroll.set(key, e.currentTarget.scrollTop) }
           const d = st.data
           const total = d?.page.total || 0
           const setPage = (p) => replaceTop({ pn: Math.max(1, p) })
