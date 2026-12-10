@@ -325,8 +325,65 @@ window.__ModuleLoader__.load({
               `${t.author} · ${t.replies} 回复 · ${ago(t.lastTime || t.createTime)}`))
         }
 
+        // ---------------------------------------------------------- scroll memory
+        // A list is unmounted while a thread is open, so its scroll position has to be put back by
+        // hand when we come back. One memory per view lives here, outside the components.
+        const scrollMemory = new Map()
+
+        /**
+         * Put a list back where it was. On the frame we come back the list is often still being laid
+         * out (the card is sizing, thumbnails are not placed yet), so a single scrollTop assignment
+         * gets clamped to whatever height exists at that moment. Keep assigning until it sticks, give
+         * up after a couple of seconds, and stop the moment the user takes the scroll over.
+         */
+        function restoreScroll(el, top, done) {
+          if (!el || top == null) { if (done) done(); return () => {} }
+          const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (f) => setTimeout(f, 16)
+          let frames = 0
+          let finished = false
+          const finish = () => {
+            if (finished) return
+            finished = true
+            for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) window.removeEventListener(type, finish, true)
+            if (done) done()
+          }
+          for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) window.addEventListener(type, finish, true)
+          const step = () => {
+            if (finished) return
+            if (!el.isConnected || frames > 180) return finish()
+            try { el.scrollTop = top } catch { return finish() }
+            if (Math.abs(el.scrollTop - top) < 2) return finish()
+            frames += 1
+            raf(step)
+          }
+          step()
+          return finish
+        }
+
+        /** Remember where a list was left; puts it back when the view mounts again. */
+        function useScrollMemory(key, onUserScroll) {
+          const ref = useRef(null)
+          const restoring = useRef(false)
+          React.useLayoutEffect(() => {
+            const el = ref.current
+            if (!el) return undefined
+            restoring.current = true
+            const cancel = restoreScroll(el, scrollMemory.get(key) || 0, () => { restoring.current = false })
+            // a different list (new sort / page) reuses this element: the old offset must not keep
+            // winning over the new one
+            return () => { cancel(); restoring.current = false }
+          }, [key])
+          const onScroll = (e) => {
+            // while the position is being put back, the scroll events are ours, not the user's
+            if (restoring.current) return
+            scrollMemory.set(key, e.currentTarget.scrollTop)
+            if (onUserScroll) onUserScroll(e)
+          }
+          return [ref, onScroll]
+        }
+
         // Feed survives switching tabs / opening a thread and coming back.
-        const feed = { threads: [], pn: 0, loading: false, refreshing: false, error: null, listeners: new Set(), scroll: 0, resets: 0 }
+        const feed = { threads: [], pn: 0, loading: false, refreshing: false, error: null, listeners: new Set(), resets: 0 }
         const feedEmit = () => { feed.snap = { ...feed }; for (const fn of [...feed.listeners]) fn() }
         feed.snap = { ...feed }
         const useFeed = () => useSyncExternalStore((fn) => { feed.listeners.add(fn); return () => feed.listeners.delete(fn) }, () => feed.snap)
@@ -338,7 +395,7 @@ window.__ModuleLoader__.load({
             if (reset) {
               // a fresh batch (the server never repeats a feed), shown in place of the old list
               const d = await call('recommend', { pn: 1 })
-              feed.threads = d.threads; feed.pn = 1; feed.scroll = 0; feed.resets += 1
+              feed.threads = d.threads; feed.pn = 1; feed.resets += 1
             } else {
               const d = await call('recommend', { pn: feed.pn + 1 })
               const seen = new Set(feed.threads.map((t) => t.tid))
@@ -353,21 +410,31 @@ window.__ModuleLoader__.load({
         function Recommend() {
           const f = useFeed()
           const a = useAuth()
-          const ref = useRef(null)
-          const restoring = useRef(false)
+          const { refreshTick } = useStore()
+          const [ref, onScroll] = useScrollMemory('rec', (e) => {
+            const el = e.currentTarget
+            if (el.scrollHeight - el.scrollTop - el.clientHeight < 120 && !feed.loading && !feed.error && feed.threads.length) loadFeed(false)
+          })
+          const resetsSeen = useRef(feed.resets)
+          const seenTick = useRef(refreshTick)
+          // First open loads the feed. A refresh (button or hotkey) reloads it from the top.
           useEffect(() => {
             if (!feed.threads.length && !feed.loading) loadFeed(true)
-            if (feed.scroll) { restoring.current = true; restoreScroll(ref.current, feed.scroll, () => { restoring.current = false }) }
           }, [])
-          useEffect(() => { if (ref.current && f.resets) ref.current.scrollTop = 0 }, [f.resets])
-          const { refreshTick } = useStore()
-          const seenTick = useRef(refreshTick)
-          useEffect(() => { if (refreshTick !== seenTick.current) { seenTick.current = refreshTick; loadFeed(true) } }, [refreshTick])
-          const onScroll = (e) => {
-            const el = e.currentTarget
-            if (!restoring.current) feed.scroll = el.scrollTop
-            if (el.scrollHeight - el.scrollTop - el.clientHeight < 120 && !feed.loading && !feed.error && feed.threads.length) loadFeed(false)
-          }
+          useEffect(() => {
+            if (refreshTick === seenTick.current) return
+            seenTick.current = refreshTick
+            loadFeed(true)
+          }, [refreshTick])
+          // A fresh batch replaces the list in place: show its top and forget the old offset, so
+          // nothing puts the card back on a position that no longer exists. Coming back from a thread
+          // must not land here — `resets` only moves when a reload actually happened.
+          useEffect(() => {
+            if (feed.resets === resetsSeen.current) return
+            resetsSeen.current = feed.resets
+            scrollMemory.set('rec', 0)
+            if (ref.current) ref.current.scrollTop = 0
+          }, [f.resets])
           return h('div', { className: 'tb-scroll', ref, onScroll },
             a.checked && !a.loggedIn && h('div', { className: 'tb-muted', style: { padding: '4px 8px' } }, '未登录，推荐不是个性化的'),
             f.refreshing && f.threads.length > 0 && h('div', { className: 'tb-muted', style: { padding: '4px 8px' } }, '正在刷新…'),
@@ -400,7 +467,9 @@ window.__ModuleLoader__.load({
             return () => { clearTimeout(tm); ac.abort() }
           }, [q])
           const liked = likedState.data?.forums || []
-          return h('div', { className: 'tb-scroll' },
+          // the 进吧 tab keeps its place too, e.g. after opening a forum from 最近访问 and coming back
+          const [ref, onScroll] = useScrollMemory('home')
+          return h('div', { className: 'tb-scroll', ref, onScroll },
             h('form', { className: 'tb-form', style: { padding: '4px 2px' }, onSubmit: (e) => { e.preventDefault(); openForum(q) } },
               h('input', { className: 'tb-input', value: q, placeholder: '输入吧名，回车进入', onChange: (e) => setQ(e.target.value) }),
               h('button', { className: 'tb-btn', type: 'submit', disabled: !q.trim() }, '进吧')),
@@ -422,46 +491,27 @@ window.__ModuleLoader__.load({
               ' 粘贴 BDUSS。'))
         }
 
-        /**
-         * Put a scroll container back where it was. Setting scrollTop in one go can be clamped to
-         * whatever height the list has at that moment (the card may still be sizing, images may not
-         * be laid out yet), so keep trying for a few frames and stop once it sticks.
-         */
-        function restoreScroll(el, top, done) {
-          const finish = () => { done && done() }
-          if (!el || top == null) return finish()
-          const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (f) => setTimeout(f, 16)
-          let n = 0
-          const step = () => {
-            if (!el.isConnected || n > 60) return finish()
-            try { el.scrollTop = top } catch { return finish() }
-            if (Math.abs(el.scrollTop - top) < 2 || n >= 60) return finish()
-            n += 1
-            raf(step)
-          }
-          step()
-        }
-
         const forumCache = new Map()
-        const forumScroll = new Map()
         function Forum({ entry }) {
           const { kw, pn, sort, good } = entry
           const { refreshTick } = useStore()
-          const key = `${kw}|${pn}|${sort}|${good}|${refreshTick || 0}`
-          const st = useLoad('forum', { kw, pn, sort, good }, key, forumCache)
-          const scrollRef = useRef(null)
-          // remember where the list was scrolled, so coming back from a thread lands on the same spot
-          const restored = useRef(null)
-          const restoring = useRef(false)
-          React.useLayoutEffect(() => {
-            const el = scrollRef.current
-            if (!el || !st.data || restored.current === key) return
-            restored.current = key
-            // a saved position means we came back from a thread; a new sort / page starts at the top
-            restoring.current = true
-            restoreScroll(el, forumScroll.get(key) || 0, () => { restoring.current = false })
-          }, [key, st.data])
-          const onScroll = (e) => { if (restored.current === key && !restoring.current) forumScroll.set(key, e.currentTarget.scrollTop) }
+          // the load key carries the refresh tick (a refresh must refetch), the scroll key does not:
+          // refreshing a thread elsewhere must not throw away this list's position.
+          const loadKey = `${kw}|${pn}|${sort}|${good}|${refreshTick || 0}`
+          const viewKey = `forum|${kw}|${pn}|${sort}|${good}`
+          const st = useLoad('forum', { kw, pn, sort, good }, loadKey, forumCache)
+          // a new sort / page is a different list and starts at the top; coming back from a thread
+          // lands on the spot this list was left at
+          const [scrollRef, onScroll] = useScrollMemory(viewKey)
+          // refreshing this view starts it at the top, but a tick that happened while we were in a
+          // thread must not move the list when we come back
+          const tickSeen = useRef(refreshTick)
+          useEffect(() => {
+            if (refreshTick === tickSeen.current) return
+            tickSeen.current = refreshTick
+            scrollMemory.set(viewKey, 0)
+            if (scrollRef.current) scrollRef.current.scrollTop = 0
+          }, [refreshTick, viewKey])
           const d = st.data
           const total = d?.page.total || 0
           const setPage = (p) => replaceTop({ pn: Math.max(1, p) })
